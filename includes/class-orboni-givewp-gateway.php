@@ -1,7 +1,6 @@
 <?php
 
 use Give\Donations\Models\Donation;
-use Give\Donations\Models\DonationNote;
 use Give\Donations\ValueObjects\DonationStatus;
 use Give\Framework\Http\Response\Types\RedirectResponse;
 use Give\Framework\PaymentGateways\Commands\RedirectOffsite;
@@ -183,9 +182,13 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
             $param = is_array($data) ? (string) ($data['param'] ?? '') : '';
             Orboni_GiveWP_Log::error(sprintf('Donation %d: Orboni refused a session (%s): %s', $donation->id, $type, $session->get_error_message()), ['donation_id' => $donation->id]);
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            if ($type === 'amount_too_small' || ($type === 'invalid_request_error' && $param === 'amount')) {
-                self::refuse($donation, __('This donation is below the minimum amount for a crypto payment.', 'orboni-for-givewp'));
+            // Under the minimum of every network it could be paid on.
+            if ($type === 'amount_too_small') {
+                self::refuse($donation, __('This donation is below the minimum amount for a crypto payment.', 'orboni-for-givewp'), $session->get_error_message());
+            }
+            // Outside Orboni's own limits, at either end.
+            if ($type === 'invalid_request_error' && $param === 'amount') {
+                self::refuse($donation, __('This amount is too small or too large for a crypto payment.', 'orboni-for-givewp'), $session->get_error_message());
             }
 
             self::refuse($donation, self::unavailable(), sprintf(
@@ -199,18 +202,13 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
             self::refuse($donation, self::unavailable());
         }
 
-        $expires = (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS;
-        give_update_meta($donation->id, self::META_SESSION, $session['id']);
-        give_update_meta($donation->id, self::META_AMOUNT, $amount.strtolower($currency));
-        DonationNote::create([
-            'donationId' => $donation->id,
-            'content' => sprintf(
-                /* translators: %s: Orboni checkout session id */
-                __('Donor sent to the Orboni payment page (session %s).', 'orboni-for-givewp'),
-                $session['id']
-            ),
-        ]);
-        Orboni_GiveWP_Sync::schedule($donation->id, $expires);
+        try {
+            Orboni_GiveWP_Sync::start($donation->id, $session['id'], $amount.strtolower($currency), (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS);
+        } catch (Throwable $e) {
+            // A payment on it could not be matched to this donation.
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: session %s was made but not saved: %s', $donation->id, $session['id'], $e->getMessage()), ['donation_id' => $donation->id]);
+            self::refuse($donation, self::unavailable(), __('The Orboni payment page could not be saved with this donation, so the donor was not sent to it.', 'orboni-for-givewp'));
+        }
         Orboni_GiveWP_Log::info(sprintf('Donation %d: session %s for %s.', $donation->id, $session['id'], self::format_minor($amount, $currency)), ['donation_id' => $donation->id]);
 
         return new RedirectOffsite($session['url']);
@@ -246,17 +244,10 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
      */
     protected function handleReturn(array $queryParams): RedirectResponse
     {
-        $donation = Donation::find((int) ($queryParams['donation-id'] ?? 0));
-        if (! $donation || $donation->gatewayId !== self::ID) {
-            return new RedirectResponse(home_url('/'));
-        }
+        $donation_id = (int) ($queryParams['donation-id'] ?? 0);
+        Orboni_GiveWP_Sync::sync($donation_id);
 
-        $session = self::read_session($donation);
-        if ($session !== null) {
-            Orboni_GiveWP_Sync::apply_locked($donation->id, $session);
-        }
-
-        return new RedirectResponse(self::return_url($donation, 'success'));
+        return new RedirectResponse(self::return_url($donation_id, 'success'));
     }
 
     /**
@@ -270,70 +261,22 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
      */
     protected function handleCancel(array $queryParams): RedirectResponse
     {
-        $donation = Donation::find((int) ($queryParams['donation-id'] ?? 0));
-        if (! $donation || $donation->gatewayId !== self::ID) {
-            return new RedirectResponse(home_url('/'));
-        }
-        $back = self::return_url($donation, 'cancel');
+        $donation_id = (int) ($queryParams['donation-id'] ?? 0);
+        [$result, $session] = Orboni_GiveWP_Sync::give_up($donation_id);
 
-        $session = self::read_session($donation);
-        if ($session !== null && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
-            $closed = (new Orboni_GiveWP_Api(Orboni_GiveWP_Settings::key_for_session($session['id'])))->expire_session($session['id']);
-            if (is_wp_error($closed)) {
-                Orboni_GiveWP_Log::error(sprintf('Donation %d: could not close session %s: %s', $donation->id, $session['id'], $closed->get_error_message()), ['donation_id' => $donation->id]);
-                $session = null;
-            } else {
-                $session = $closed;
-            }
-        }
+        // Something was paid, or another request has the donation, as when a payment has just come.
+        $paid = $session !== null ? Orboni_GiveWP_Sync::has_money($session) : $result === 'busy';
 
-        if ($session === null) {
-            return new RedirectResponse($back);
-        }
-
-        if (($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-            Orboni_GiveWP_Sync::cancel_locked($donation->id, $session);
-
-            return new RedirectResponse($back);
-        }
-
-        // Something was paid: the donation follows it, and the donor sees where it stands.
-        Orboni_GiveWP_Sync::apply_locked($donation->id, $session);
-
-        return new RedirectResponse(self::return_url($donation, 'success'));
+        return new RedirectResponse(self::return_url($donation_id, $paid ? 'success' : 'cancel'));
     }
 
     /** GiveWP's own page for the donor: "success" (the receipt) or "cancel" (back to the form). */
-    private static function return_url(Donation $donation, $which)
+    private static function return_url($donation_id, $which)
     {
-        $urls = give_get_meta($donation->id, self::META_RETURN, true);
+        $urls = give_get_meta($donation_id, self::META_RETURN, true);
         $urls = is_array($urls) ? $urls : [];
 
         return self::url_arg($urls[$which] ?? '') ?: (self::url_arg($urls['success'] ?? '') ?: home_url('/'));
-    }
-
-    /**
-     * The donation's session as Orboni shows it now; null when there is none
-     * or Orboni could not be asked.
-     *
-     * @return array<string, mixed>|null
-     */
-    public static function read_session(Donation $donation)
-    {
-        $id = (string) give_get_meta($donation->id, self::META_SESSION, true);
-        $secret = Orboni_GiveWP_Settings::key_for_session($id);
-        if ($id === '' || $secret === '') {
-            return null;
-        }
-
-        $session = (new Orboni_GiveWP_Api($secret))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_GiveWP_Log::error(sprintf('Donation %d: could not read session %s: %s', $donation->id, $id, $session->get_error_message()), ['donation_id' => $donation->id]);
-
-            return null;
-        }
-
-        return $session;
     }
 
     /**
@@ -424,7 +367,7 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
      */
     private static function refuse(Donation $donation, $message, $note = '')
     {
-        DonationNote::create(['donationId' => $donation->id, 'content' => $note !== '' ? $note : $message]);
+        Orboni_GiveWP_Sync::note($donation->id, $note !== '' ? $note : $message);
         $donation->status = DonationStatus::FAILED();
         $donation->save();
 
@@ -434,12 +377,6 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
     private static function unavailable()
     {
         return __('Crypto donations are not available right now. Please try again in a minute or choose another way to give.', 'orboni-for-givewp');
-    }
-
-    /** Completed, or past it (refunded): a payment never changes these but a reversal. */
-    public static function is_paid_status($status)
-    {
-        return in_array((string) $status, [DonationStatus::COMPLETE, DonationStatus::REFUNDED], true);
     }
 
     public static function supports_currency($currency)

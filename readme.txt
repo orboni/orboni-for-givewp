@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, donations, usdt, bitcoin
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -33,7 +33,7 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 
 **Built for real donations**
 
-* Underpaid and reversed payments, and payments held for your review, leave the donation in Processing with a note, so nothing is counted by mistake. An overpaid donation is completed, and its note says how much arrived.
+* Underpaid payments, and payments held for your review, leave the donation in Processing with a note. A donation whose payment leaves the chain is Revoked and taken off GiveWP's totals until it is paid again. An overpaid donation is completed, and its note says how much arrived.
 * GiveWP's test mode uses your Orboni test key: try the whole flow, simulate a payment, and switch test mode off to take real donations.
 * Works with the visual form builder's forms and with GiveWP's option-based forms.
 
@@ -85,7 +85,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a donor presses Donate with "Crypto"**, the plugin sends Orboni the donation's amount and currency, the form's title, the donation's number, your site's name, the donor's email address, the donor's language, the addresses to return the donor to, the donation's and the form's ids and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the donor a receipt.
-* **When the donor returns or cancels, when a webhook arrives, and in a few scheduled checks after the payment page is opened and after it expires**, the plugin asks Orboni for the payment's status by its session id; when the donor cancels with nothing paid, it asks Orboni to close the page.
+* **When the donor returns or cancels, when a webhook arrives, and in scheduled checks: after the payment page is opened and after it expires, for two days after a payment, and again after one that could not be done**, the plugin asks Orboni for the payment's status by its session id; when the donor cancels with nothing paid, it asks Orboni to close the page.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-givewp/v1/webhook`, signed with your endpoint's secret.
 * The donor pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -99,6 +99,16 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. A donation paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.2 =
+* When the donation could not be updated, its payment is tried again for about three days: by the webhook, the donor's return or a scheduled check. Before, it could be lost, or saved without its transaction id.
+* When another plugin stops GiveWP while it completes a donation, the receipt is sent and, if GiveWP's own steps had begun, a note says what to check. Those steps are not run twice.
+* Scheduled checks find a payment that left the chain, for two days after the donation is paid, also when the webhook was lost. The donation is then taken off GiveWP's totals, and counted once when it is paid again. Before, it stayed in them and was counted twice.
+* When a payment on its way is no longer on the chain, the donation is Pending again, or Abandoned once the page has expired.
+* When a donation was completed by hand before its payment was recorded, the payment is added to it, with a note. A payment for a donation that was refunded or put in the trash is said in a note.
+* A payment is recorded when the donation's payment method was changed while the page was open.
+* An amount Orboni does not take is said on the form, instead of "not available right now".
+* Uninstalling removes the plugin's scheduled checks, and Orboni as the default gateway.
 
 = 1.0.1 =
 * The notice that a newer GiveWP is needed shows on the Plugins screen only.

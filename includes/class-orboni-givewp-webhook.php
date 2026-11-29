@@ -1,7 +1,5 @@
 <?php
 
-use Give\Donations\Models\Donation;
-
 defined('ABSPATH') || exit;
 
 /**
@@ -11,11 +9,12 @@ defined('ABSPATH') || exit;
  * read back from Orboni before anything changes — the donation follows the
  * session as it is now, never an old event's copy of it.
  *
- * Answers: 200 for an event taken or one that is not this site's (Orboni
- * sends every event of a project to each of its endpoints, and a non-2xx
- * would be sent again for days); 401 for a bad signature; 400 for a body that
- * is no event; 503 while the site cannot decide yet (no signing secret
- * saved, Orboni not answering, the donation busy) — Orboni retries it later.
+ * Answers: 200 for an event whose donation follows it now, or one that is
+ * not this site's (Orboni sends every event of a project to each of its
+ * endpoints, and a non-2xx would be sent again for days); 401 for a bad
+ * signature; 400 for a body that is no event; 503 while the site cannot do
+ * it (no signing secret saved, Orboni not answering, the donation busy, or
+ * GiveWP failed at a step) — Orboni sends it again later.
  */
 class Orboni_GiveWP_Webhook
 {
@@ -79,34 +78,36 @@ class Orboni_GiveWP_Webhook
             return self::answer(200, 'ignored');
         }
 
-        $donation = Donation::find((int) $reference);
-        if (! $donation || $donation->gatewayId !== Orboni_GiveWP_Gateway::ID
-            || (string) give_get_meta($donation->id, Orboni_GiveWP_Gateway::META_SESSION, true) !== $id) {
+        $donation_id = (int) $reference;
+        try {
+            $known = Orboni_GiveWP_Sync::knows($donation_id, $id);
+        } catch (Throwable $e) {
+            Orboni_GiveWP_Log::error(sprintf('Webhook %s, donation %d: %s', $type, $donation_id, $e->getMessage()), ['donation_id' => $donation_id]);
+
+            return self::answer(503, 'failed');
+        }
+        if (! $known) {
             Orboni_GiveWP_Log::info(sprintf('Webhook %s for session %s: no donation on this site has it.', $type, $id));
 
             return self::answer(200, 'ignored');
         }
-
-        $key = Orboni_GiveWP_Settings::key_for_session($id);
-        if ($key === '') {
+        if (Orboni_GiveWP_Settings::key_for_session($id) === '') {
             return self::answer(503, 'not_configured');
         }
 
-        $session = (new Orboni_GiveWP_Api($key))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_GiveWP_Log::error(sprintf('Webhook %s, donation %d: could not read session %s back: %s', $type, $donation->id, $id, $session->get_error_message()), ['donation_id' => $donation->id]);
+        [$result] = Orboni_GiveWP_Sync::sync($donation_id, $type, (string) ($event['id'] ?? ''));
+        Orboni_GiveWP_Log::info(sprintf('Webhook %s, donation %d: %s.', $type, $donation_id, $result), ['donation_id' => $donation_id]);
 
-            return self::answer(503, 'retry_later');
+        switch ($result) {
+            case 'applied':
+                return self::answer(200, 'received');
+            case 'duplicate':
+                return self::answer(200, 'duplicate');
+            case 'none':
+                return self::answer(200, 'ignored');
+            default:
+                return self::answer(503, $result);
         }
-
-        $taken = Orboni_GiveWP_Sync::apply_locked($donation->id, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            return self::answer(503, 'busy');
-        }
-
-        Orboni_GiveWP_Log::info(sprintf('Webhook %s, donation %d: %s.', $type, $donation->id, $taken ? 'applied' : 'already taken'), ['donation_id' => $donation->id]);
-
-        return self::answer(200, $taken ? 'received' : 'duplicate');
     }
 
     private static function answer($code, $result)

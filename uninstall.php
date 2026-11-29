@@ -15,10 +15,17 @@ if (is_array($orboni_givewp_settings)) {
             unset($orboni_givewp_settings[$orboni_givewp_list]['orboni']);
         }
     }
+    // The forms' default gateway, if it was this one.
+    foreach (['default_gateway', 'default_gateway_v3'] as $orboni_givewp_default) {
+        if (($orboni_givewp_settings[$orboni_givewp_default] ?? '') === 'orboni') {
+            unset($orboni_givewp_settings[$orboni_givewp_default]);
+        }
+    }
     update_option('give_settings', $orboni_givewp_settings);
 }
 
 if (function_exists('as_unschedule_all_actions')) {
-    as_unschedule_all_actions('orboni_givewp_check_donation', [], 'orboni');
+    // By the hook alone: with a group, empty arguments would match only checks that have none.
+    as_unschedule_all_actions('orboni_givewp_check_donation');
 }
 wp_unschedule_hook('orboni_givewp_check_donation');
