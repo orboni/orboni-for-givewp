@@ -51,6 +51,9 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
      */
     public const META_RETURN = '_orboni_return_urls';
 
+    /** Orboni puts the page's id in its place in the way back's addresses. */
+    public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
+
     /** @var list<string> GiveWP's signed routes: the donor's way back from the payment page. */
     public $secureRouteMethods = ['handleReturn', 'handleCancel'];
 
@@ -170,9 +173,12 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
             'success' => $success,
             'cancel' => self::url_arg($gatewayData['cancelUrl'] ?? '') ?: $success,
         ]);
+        // Orboni puts the page's own id in place of the placeholder: the donor comes back
+        // from the page they left. Added after the signature, which covers only GiveWP's
+        // own arguments, as it is: the placeholder's braces are what Orboni looks for.
         $body = self::session_body($donation, $amount, $currency, [
-            'success_url' => $this->generateSecureGatewayRouteUrl('handleReturn', $donation->id, ['donation-id' => $donation->id]),
-            'cancel_url' => $this->generateSecureGatewayRouteUrl('handleCancel', $donation->id, ['donation-id' => $donation->id]),
+            'success_url' => $this->generateSecureGatewayRouteUrl('handleReturn', $donation->id, ['donation-id' => $donation->id]).'&session='.self::SESSION_PLACEHOLDER,
+            'cancel_url' => $this->generateSecureGatewayRouteUrl('handleCancel', $donation->id, ['donation-id' => $donation->id]).'&session='.self::SESSION_PLACEHOLDER,
         ]);
 
         $session = (new Orboni_GiveWP_Api($secret))->create_session($body, self::idempotency_key($donation, $amount, $currency));
@@ -236,23 +242,28 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
     }
 
     /**
-     * The donor is back from the payment page: the session is read once, so
-     * the donation is right on the receipt even before the webhook comes, or
-     * without one.
+     * The donor is back from the payment page: the page they left is read
+     * once, so the donation is right on the receipt even before the webhook
+     * comes, or without one. While that page is open with nothing paid on
+     * it, the donor goes back to it; otherwise to the receipt.
      *
      * @param  array<string, mixed>  $queryParams
      */
     protected function handleReturn(array $queryParams): RedirectResponse
     {
         $donation_id = (int) ($queryParams['donation-id'] ?? 0);
-        Orboni_GiveWP_Sync::sync($donation_id);
+        [, $session] = Orboni_GiveWP_Sync::sync($donation_id, '', '', self::page_left($queryParams));
+
+        if (is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid' && self::url_arg($session['url'] ?? '') !== '') {
+            return new RedirectResponse(self::url_arg($session['url']));
+        }
 
         return new RedirectResponse(self::return_url($donation_id, 'success'));
     }
 
     /**
      * The payment page's "Cancel and go back", and its "Back to the store"
-     * once it expired. With nothing paid the page is closed on Orboni (money
+     * once it expired. With nothing paid that page is closed on Orboni (money
      * sent to it later is held for the charity, never pays a cancelled
      * donation) and the donation cancelled; the donor is back on the form. A
      * payment already on its way is applied, and the donor sees the receipt.
@@ -262,12 +273,25 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
     protected function handleCancel(array $queryParams): RedirectResponse
     {
         $donation_id = (int) ($queryParams['donation-id'] ?? 0);
-        [$result, $session] = Orboni_GiveWP_Sync::give_up($donation_id);
+        [$result, $session] = Orboni_GiveWP_Sync::give_up($donation_id, self::page_left($queryParams));
 
         // Something was paid, or another request has the donation, as when a payment has just come.
         $paid = $session !== null ? Orboni_GiveWP_Sync::has_money($session) : $result === 'busy';
 
         return new RedirectResponse(self::return_url($donation_id, $paid ? 'success' : 'cancel'));
+    }
+
+    /**
+     * The page the way back names, as Orboni filled it in: read only if it
+     * is the donation's own ({@see Orboni_GiveWP_Sync::locked()}).
+     *
+     * @param  array<string, mixed>  $queryParams
+     */
+    private static function page_left(array $queryParams)
+    {
+        $id = is_string($queryParams['session'] ?? null) ? $queryParams['session'] : '';
+
+        return preg_match(Orboni_GiveWP_Api::SESSION_ID, $id) === 1 ? $id : '';
     }
 
     /** GiveWP's own page for the donor: "success" (the receipt) or "cancel" (back to the form). */

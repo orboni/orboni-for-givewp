@@ -17,7 +17,7 @@ defined('ABSPATH') || exit;
  * - on its way (processing) → Processing, and back to Pending if that
  *   payment is gone; short of the amount (partially_paid) or held for the
  *   charity's review (held) → Processing, with a note saying what happened
- *   and what to do;
+ *   and what to do; a cancelled donation stays Cancelled, with the note;
  * - expired with nothing paid → Abandoned, while the donation still waits;
  * - the donor's "Cancel and go back" with nothing paid → Cancelled;
  * - a completed donation is taken back only when Orboni says money that paid
@@ -89,10 +89,17 @@ class Orboni_GiveWP_Sync
 
     private const CHECK_GROUP = 'orboni';
 
-    /** Minutes after the session is made, then after it expires, that it is read back. */
+    /**
+     * Minutes after the session is made, then after it expires, that it is
+     * read back. Orboni completes a payment that arrives up to a day after
+     * its page expired (`late_watch_hours`, 24).
+     */
     private const CHECK_AFTER_CREATED = [10];
 
-    private const CHECK_AFTER_EXPIRY = [2, 30, 65];
+    private const CHECK_AFTER_EXPIRY = [2, 30, 65, 180, 480, 1440, 1500];
+
+    /** Hours after a page expired that Orboni may still take a payment on it. */
+    private const LATE_HOURS = 25;
 
     /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
     private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
@@ -101,6 +108,23 @@ class Orboni_GiveWP_Sync
     private const CHECK_AGAIN = 15;
 
     private const CHECK_AGAIN_DAYS = 3;
+
+    /**
+     * A payment on its way or held for review is read back, further apart
+     * the longer ago its page ended (at most this many minutes), for as long
+     * as Orboni watches a transfer on its way (`pending_watch_days`).
+     */
+    private const WATCH_LONGEST = 720;
+
+    private const WATCH_DAYS = 14;
+
+    /**
+     * The page this request closed for its donation, by the donor's back
+     * link: the cancel that follows has nothing more to close.
+     *
+     * @var array<int, string>
+     */
+    private static $closed = [];
 
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
@@ -113,6 +137,13 @@ class Orboni_GiveWP_Sync
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
+        // However it is cancelled: by an admin, the donor's back link, another plugin.
+        add_action('give_update_payment_status', [self::class, 'cancelled'], 10, 2);
+        // GiveWP 4.6's own trash (the donations list, its REST API) saves no status through the model.
+        add_action('givewp_donation_trashed', [self::class, 'trashed']);
+        // Deleted for good, while its meta is still there: the model's way, then GiveWP's older one.
+        add_action('givewp_donation_deleting', [self::class, 'deleting']);
+        add_action('give_payment_delete', [self::class, 'deleting']);
         add_action('give_pre_complete_donation', [self::class, 'actions_begin'], PHP_INT_MIN);
         // GiveWP sends the receipt at 999.
         add_action('give_complete_donation', [self::class, 'actions_past_receipt'], 1000);
@@ -243,25 +274,27 @@ class Orboni_GiveWP_Sync
     /**
      * The donation's session read back and applied.
      *
+     * @param  string  $page  the page the donor came back from, as the way back names it
      * @return array{0: string, 1: array<string, mixed>|null} see {@see locked()}
      */
-    public static function sync($donation_id, $event = '', $event_id = '')
+    public static function sync($donation_id, $event = '', $event_id = '', $page = '')
     {
         return self::locked((int) $donation_id, static function (Donation $donation, array $session) use ($event) {
             self::apply($donation, $session, $event);
 
             return $session;
-        }, $event_id);
+        }, $event_id, $page);
     }
 
     /**
-     * The donor went back from the payment page. With nothing paid it is
-     * closed on Orboni, and the donation cancelled if it still waits;
-     * otherwise the donation follows the payment.
+     * The donor went back from the payment page. With nothing paid that page
+     * is closed on Orboni, and no other, and the donation cancelled if it
+     * still waits; otherwise the donation follows the payment.
      *
+     * @param  string  $page  the page the donor left, as the way back names it
      * @return array{0: string, 1: array<string, mixed>|null} see {@see locked()}
      */
-    public static function give_up($donation_id)
+    public static function give_up($donation_id, $page = '')
     {
         return self::locked((int) $donation_id, static function (Donation $donation, array $session, Orboni_GiveWP_Api $api) {
             $id = (string) ($session['id'] ?? '');
@@ -271,6 +304,7 @@ class Orboni_GiveWP_Sync
                     throw new RuntimeException('The payment page could not be closed: '.$closed->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- only logged.
                 }
                 $session = $closed;
+                self::$closed[(int) $donation->id] = $id;
             }
 
             $waits = in_array($donation->status->getValue(), [DonationStatus::PENDING, DonationStatus::ABANDONED], true);
@@ -282,7 +316,7 @@ class Orboni_GiveWP_Sync
             }
 
             return $session;
-        });
+        }, '', $page);
     }
 
     /**
@@ -293,14 +327,20 @@ class Orboni_GiveWP_Sync
      * logged, and a later call goes on from it; the event is taken only
      * after them all.
      *
+     * The session is the donation's own. GiveWP makes a new donation, and
+     * so a new page, for each form sent: the page a way back names is that
+     * one, and an address naming another is answered with the donation's
+     * own all the same.
+     *
      * @param  callable(Donation, array<string, mixed>, Orboni_GiveWP_Api): array<string, mixed>  $work
+     * @param  string  $page  the page the donor came back from, when the way back names one
      * @return array{0: string, 1: array<string, mixed>|null} `applied`,
-     *                                                        `duplicate` (an event already taken) or `none` (no such donation, or it
-     *                                                        has no session); or, to be tried again, `busy`, `unavailable` (Orboni
-     *                                                        did not answer, or the key is gone) or `failed`. Then the session,
-     *                                                        when it was read.
+     *                                                        `duplicate` (an event already taken), `none` (no such donation, or it
+     *                                                        has no session) or `gone` (Orboni has no such session for this key);
+     *                                                        or, to be tried again, `busy`, `unavailable` (Orboni did not answer,
+     *                                                        or the key is gone) or `failed`. Then the session, when it was read.
      */
-    private static function locked($donation_id, callable $work, $event_id = '')
+    private static function locked($donation_id, callable $work, $event_id = '', $page = '')
     {
         $lock = 'orboni_givewp_lock_'.$donation_id;
         if (! Orboni_GiveWP_Lock::take($lock)) {
@@ -316,6 +356,9 @@ class Orboni_GiveWP_Sync
             if ($session_id === '') {
                 return ['none', null];
             }
+            if ($page !== '' && $page !== $session_id) {
+                Orboni_GiveWP_Log::info(sprintf('Donation %d: the way back named session %s, which is not its own; its own (%s) is read.', $donation_id, $page, $session_id), ['donation_id' => $donation_id]);
+            }
 
             $taken = self::meta($donation_id, self::META_EVENTS);
             $taken = is_array($taken) ? $taken : [];
@@ -325,6 +368,12 @@ class Orboni_GiveWP_Sync
 
             $api = new Orboni_GiveWP_Api(Orboni_GiveWP_Settings::key_for_session($session_id));
             $read = $api->get_session($session_id);
+            if (is_wp_error($read) && self::not_found($read)) {
+                // Not this key's (test and live switched, a site moved): asking again finds no more.
+                Orboni_GiveWP_Log::error(sprintf('Donation %d: Orboni has no session %s for this key.', $donation_id, $session_id), ['donation_id' => $donation_id]);
+
+                return ['gone', null];
+            }
             if (is_wp_error($read)) {
                 Orboni_GiveWP_Log::error(sprintf('Donation %d: could not read session %s: %s', $donation_id, $session_id, $read->get_error_message()), ['donation_id' => $donation_id]);
                 self::check_again($donation_id);
@@ -333,6 +382,7 @@ class Orboni_GiveWP_Sync
             }
             $session = $read;
             $session = $work($donation, $session, $api);
+            self::keep_watching($donation_id, $session);
 
             if ($event_id !== '') {
                 $taken[] = $event_id;
@@ -384,17 +434,106 @@ class Orboni_GiveWP_Sync
         }
     }
 
-    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
+    /** Seconds to the next read-back: a quarter of the time since the page ended, from 15 minutes to `$longest`. */
+    private static function back_off($since, $longest)
+    {
+        return (int) min(max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $since / 4), $longest);
+    }
+
+    /**
+     * Another read-back soon, after one that could not be done; further
+     * apart the longer ago the page ended. For three days after it, or, for
+     * a payment watched ({@see on_watch()}), for as long as it is watched: a
+     * read that fails then is the only one left.
+     */
     private static function check_again($donation_id)
     {
         // Not kept before 1.0.2: a page is open for an hour.
         $ends = (int) self::meta($donation_id, self::META_EXPIRES) ?: (int) get_post_time('U', true, $donation_id) + HOUR_IN_SECONDS;
         $past = time() - $ends;
-        if ($past >= self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+        if (self::on_watch($donation_id)) {
+            self::watch($donation_id, $past);
+        } elseif ($past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+            self::add_check($donation_id, time() + self::back_off($past, DAY_IN_SECONDS));
+        }
+    }
+
+    /**
+     * A payment on its way, held for the charity's review, or part paid on a
+     * page still open, for a donation that still waits for it: read back
+     * again, further apart the longer ago its page ended, for 14 days, so it
+     * is completed once final even when no webhook comes. Orboni watches a
+     * transfer on its way that long, and held money completes only once the
+     * charity accepts it.
+     *
+     * @param  array<string, mixed>  $session  as just applied
+     */
+    private static function keep_watching($donation_id, array $session)
+    {
+        if (! self::watched((string) ($session['status'] ?? ''), (string) ($session['payment_status'] ?? ''))) {
             return;
         }
 
-        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
+        try {
+            $donation = self::fresh($donation_id);
+            if (! $donation || ! self::belongs($donation, $session) || ! self::waits($donation)) {
+                return;
+            }
+        } catch (Throwable $e) {
+            // Not read now: watched as it was, or no check would come once the fixed ones are over.
+        }
+        self::watch($donation_id, time() - (int) ($session['expires_at'] ?? 0));
+    }
+
+    /** A page in that state is watched: money on its way, held, or part paid while it is open. */
+    private static function watched($status, $payment)
+    {
+        return in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && $status === 'open');
+    }
+
+    /** The donation's page, as last applied, is watched, and the donation still waits for it. */
+    private static function on_watch($donation_id)
+    {
+        $state = explode(':', (string) self::meta($donation_id, self::META_STATE));
+        if (count($state) !== 3 || $state[0] !== (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION) || ! self::watched($state[1], $state[2])) {
+            return false;
+        }
+
+        try {
+            $donation = self::fresh($donation_id);
+        } catch (Throwable $e) {
+            // Not read now: as it was last seen.
+            return true;
+        }
+
+        return $donation !== null && self::waits($donation);
+    }
+
+    /** The next read-back of a watched payment, `$since` seconds after its page ended: until WATCH_DAYS after it. */
+    private static function watch($donation_id, $since)
+    {
+        if ($since < self::WATCH_DAYS * DAY_IN_SECONDS) {
+            self::add_check($donation_id, time() + self::back_off($since, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
+        }
+    }
+
+    /**
+     * Still waiting for its payment: not completed, refunded or in the
+     * trash, and not revoked, unless its payment was taken back here.
+     */
+    private static function waits(Donation $donation)
+    {
+        $status = $donation->status->getValue();
+        if ($status === DonationStatus::REVOKED) {
+            return in_array((string) self::meta($donation->id, self::META_STEP), [self::REVERSING, self::REVERSED_STEP], true);
+        }
+
+        return ! in_array($status, self::CLOSED, true);
+    }
+
+    /** A read-back at `$at`, unless one comes sooner. */
+    private static function add_check($donation_id, $at)
+    {
         try {
             if (function_exists('as_schedule_single_action')) {
                 $args = ['donation_id' => $donation_id];
@@ -426,6 +565,199 @@ class Orboni_GiveWP_Sync
         if ($id !== '' && Orboni_GiveWP_Settings::key_for_session($id) !== '') {
             self::sync((int) $donation_id);
         }
+    }
+
+    /**
+     * A donation cancelled (by an admin, the donor's back link once the page
+     * ran out, another plugin) or put in the trash through its model: its
+     * page is closed ({@see close_page()}).
+     *
+     * @param  int  $donation_id
+     * @param  string  $status  the donation's new status
+     */
+    public static function cancelled($donation_id, $status)
+    {
+        if (in_array($status, [DonationStatus::CANCELLED, 'trash'], true)) {
+            self::close_page((int) $donation_id, (string) $status, true);
+        }
+    }
+
+    /**
+     * Put in the trash by GiveWP's own action, once it is.
+     *
+     * @param  Donation  $donation
+     */
+    public static function trashed($donation)
+    {
+        if ($donation instanceof Donation) {
+            self::close_page((int) $donation->id, 'trash', true);
+        }
+    }
+
+    /**
+     * About to be deleted for good: its page is closed while its meta is
+     * still there. Only logged: the donation, and its notes, are going.
+     *
+     * @param  Donation|int  $donation
+     */
+    public static function deleting($donation)
+    {
+        self::close_page((int) ($donation instanceof Donation ? $donation->id : $donation), 'deleted', false);
+    }
+
+    /**
+     * The page of a donation that no longer waits for it, closed at Orboni
+     * while it may still be paid. That is while it is open, and for a day
+     * after it expired: Orboni completes a payment that arrives that late,
+     * which would complete the donation. Closed, what arrives is held for
+     * the charity's review in the Orboni dashboard. Paid meanwhile, it stays
+     * paid: the webhook or a check says so on the donation.
+     *
+     * A payment already on the page is never turned into one held for
+     * review: on its way, part paid while the page is open, or paid and not
+     * recorded here yet, the page is left as it is, and a note says so.
+     * WordPress tells its listeners after the change, so this is all that
+     * can be done for it. And a page this site last saw run out or paid,
+     * more than LATE_HOURS after its end, is not asked about: a bulk action
+     * on old donations sends nothing to Orboni.
+     *
+     * @param  string  $why  the donation's new status, or "deleted"
+     * @param  bool  $noted  whether the donation takes a note: not while it is deleted
+     */
+    private static function close_page($donation_id, $why, $noted)
+    {
+        $id = (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION);
+        $secret = $id !== '' ? Orboni_GiveWP_Settings::key_for_session($id) : '';
+        if ($secret === '' || (self::$closed[$donation_id] ?? '') === $id || self::ruled_out($donation_id, $id)) {
+            return;
+        }
+
+        try {
+            $api = new Orboni_GiveWP_Api($secret);
+            $session = $api->get_session($id);
+            if (is_wp_error($session)) {
+                // Orboni has no such page: nothing can be paid on it. Otherwise it is not closed
+                // unread, as it may have money on its way; nothing asks again.
+                if (! self::not_found($session)) {
+                    Orboni_GiveWP_Log::error(sprintf('Donation %d: %s, but session %s could not be read, so it was not closed: %s', $donation_id, $why, $id, $session->get_error_message()), ['donation_id' => $donation_id]);
+                    if ($noted) {
+                        self::note($donation_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This donation no longer waits for its payment, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it, so that money sent to it later is held for your review.', 'orboni-for-givewp'),
+                            $id
+                        ));
+                    }
+                }
+
+                return;
+            }
+            if (self::moving($donation_id, $session)) {
+                $said = sprintf('Donation %d: %s, but money is on its way on session %s; it was not closed.', $donation_id, $why, $id);
+                if ($noted) {
+                    Orboni_GiveWP_Log::info($said, ['donation_id' => $donation_id]);
+                    self::note($donation_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This donation no longer waits for its payment, but money is on its way on its Orboni payment page %s, so the page was not closed. Check the payment in the Orboni dashboard.', 'orboni-for-givewp'),
+                        $id
+                    ));
+                } else {
+                    // No note can say it: always in the log.
+                    Orboni_GiveWP_Log::error($said, ['donation_id' => $donation_id]);
+                }
+
+                return;
+            }
+            if (! self::payable($session)) {
+                return;
+            }
+
+            $session = $api->expire_session($id);
+            if (is_wp_error($session)) {
+                if (self::not_found($session)) {
+                    return;
+                }
+                Orboni_GiveWP_Log::error(sprintf('Donation %d: %s, but session %s could not be closed: %s', $donation_id, $why, $id, $session->get_error_message()), ['donation_id' => $donation_id]);
+                if ($noted) {
+                    self::note($donation_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This donation no longer waits for its payment, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so that money sent to it is held for your review.', 'orboni-for-givewp'),
+                        $id
+                    ));
+                }
+
+                return;
+            }
+            // Orboni answers a page it would not close as it is: only closed_at says it was.
+            if (! empty($session['closed_at'])) {
+                self::$closed[$donation_id] = $id;
+                Orboni_GiveWP_Log::info(sprintf('Donation %d: %s, so session %s was closed.', $donation_id, $why, $id), ['donation_id' => $donation_id]);
+                if ($noted) {
+                    self::note($donation_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This donation no longer waits for its payment: its Orboni payment page %s is closed, and money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-givewp'),
+                        $id
+                    ));
+                }
+            }
+        } catch (Throwable $e) {
+            // A listener of GiveWP's: the change itself goes on.
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: %s, but its page was not closed: %s', $donation_id, $why, $e->getMessage()), ['donation_id' => $donation_id]);
+        }
+    }
+
+    /**
+     * A page this site last saw paid, or run out more than LATE_HOURS ago:
+     * nothing can be closed on it.
+     */
+    private static function ruled_out($donation_id, $id)
+    {
+        $state = explode(':', (string) self::meta($donation_id, self::META_STATE));
+        if (count($state) !== 3 || $state[0] !== $id) {
+            return false;
+        }
+
+        return $state[1] === 'complete'
+            || ($state[1] !== 'open' && (int) self::meta($donation_id, self::META_EXPIRES) < time() - self::LATE_HOURS * HOUR_IN_SECONDS);
+    }
+
+    /**
+     * Money on the page that closing it would turn into a payment held for
+     * review: on its way, part paid while the page is open, or paid and not
+     * recorded on the donation yet.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function moving($donation_id, array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+        $payment = (string) ($session['payment_status'] ?? '');
+        $state = self::state($session);
+
+        return $payment === 'processing' || ($payment === 'partially_paid' && $status === 'open')
+            || ($state === ($session['id'] ?? '').':complete:paid' && (string) self::meta($donation_id, self::META_STATE) !== $state);
+    }
+
+    /**
+     * A page Orboni may still complete a payment on: open, or expired less
+     * than LATE_HOURS ago, not closed and not held for review (Orboni does
+     * not close one held: it answers it unchanged).
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function payable(array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+
+        return $status === 'open' || ($status === 'expired' && empty($session['closed_at']) && empty($session['needs_review'])
+            && (int) ($session['expires_at'] ?? 0) > time() - self::LATE_HOURS * HOUR_IN_SECONDS);
+    }
+
+    /** Orboni has no such session (another key's mode, a site moved). */
+    private static function not_found(WP_Error $error)
+    {
+        $data = $error->get_error_data();
+
+        return $error->get_error_code() === 'orboni_bad_session_id' || (is_array($data) && (int) ($data['status'] ?? 0) === 404);
     }
 
     /**
@@ -510,7 +842,7 @@ class Orboni_GiveWP_Sync
 
             return;
         } elseif ($new) {
-            self::move($donation, DonationStatus::PROCESSING, self::short_note($donation, $session));
+            self::processing($donation, self::short_note($donation, $session));
         }
 
         self::set_meta($donation_id, self::META_STATE, $state);
@@ -530,12 +862,12 @@ class Orboni_GiveWP_Sync
 
         switch ((string) ($session['payment_status'] ?? '')) {
             case 'processing':
-                self::move($donation, DonationStatus::PROCESSING, __('A payment is on the chain and waiting for confirmations. The donation will be completed by itself once it is final.', 'orboni-for-givewp'));
+                self::processing($donation, __('A payment is on the chain and waiting for confirmations. The donation will be completed by itself once it is final.', 'orboni-for-givewp'));
 
                 return;
 
             case 'partially_paid':
-                self::move($donation, DonationStatus::PROCESSING, $status === 'expired'
+                self::processing($donation, $status === 'expired'
                     ? sprintf(
                         /* translators: 1: the amount received, 2: the amount due, each with its currency, e.g. "25.00 EUR" */
                         __('The payment page closed partly paid: %1$s of %2$s arrived in your wallet. Orboni will not complete this donation: change its amount to what arrived and complete it, or send the money back to the donor.', 'orboni-for-givewp'),
@@ -552,7 +884,7 @@ class Orboni_GiveWP_Sync
                 return;
 
             case 'held':
-                self::move($donation, DonationStatus::PROCESSING, sprintf(
+                self::processing($donation, sprintf(
                     /* translators: %s: why Orboni held the payment, e.g. "late" or "overpaid" */
                     __('The money is in your wallet but held for your review in the Orboni dashboard (reason: %s). Accept it there and this donation is completed.', 'orboni-for-givewp'),
                     (string) ($session['review_reason'] ?? '—')
@@ -920,6 +1252,26 @@ class Orboni_GiveWP_Sync
     {
         self::set_status((int) $donation->id, $status);
         self::note($donation->id, $note);
+    }
+
+    /**
+     * Processing, then a note: money arrived, or is on its way, that does
+     * not complete the donation yet. A donation that was cancelled (by an
+     * admin, or by the donor's back link) is left so, with the note: a read
+     * does not undo a cancel. A payment Orboni completes in full still
+     * completes it.
+     *
+     * @throws Throwable when GiveWP did not change it
+     */
+    private static function processing(Donation $donation, $note)
+    {
+        if ($donation->status->getValue() !== DonationStatus::CANCELLED) {
+            self::move($donation, DonationStatus::PROCESSING, $note);
+
+            return;
+        }
+
+        self::note($donation->id, $note.' '.__('The donation was cancelled, and is left so; a payment Orboni completes in full still completes it.', 'orboni-for-givewp'));
     }
 
     /** A note is for people: one that could not be saved stops nothing. */

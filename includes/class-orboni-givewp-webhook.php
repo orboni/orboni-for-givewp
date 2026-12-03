@@ -104,6 +104,8 @@ class Orboni_GiveWP_Webhook
             case 'duplicate':
                 return self::answer(200, 'duplicate');
             case 'none':
+            case 'gone':
+                // No such donation, or Orboni has no such session for the key of its mode: never more so.
                 return self::answer(200, 'ignored');
             default:
                 return self::answer(503, $result);
