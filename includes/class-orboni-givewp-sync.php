@@ -619,7 +619,10 @@ class Orboni_GiveWP_Sync
      * WordPress tells its listeners after the change, so this is all that
      * can be done for it. And a page this site last saw run out or paid,
      * more than LATE_HOURS after its end, is not asked about: a bulk action
-     * on old donations sends nothing to Orboni.
+     * on old donations sends nothing to Orboni. The page is asked once, with
+     * a short wait, inside the request that cancels, trashes or deletes:
+     * once Orboni is not reached, no other donation of that request is
+     * asked, and each one left unread gets its note (or its log line).
      *
      * @param  string  $why  the donation's new status, or "deleted"
      * @param  bool  $noted  whether the donation takes a note: not while it is deleted
@@ -633,7 +636,7 @@ class Orboni_GiveWP_Sync
         }
 
         try {
-            $api = new Orboni_GiveWP_Api($secret);
+            $api = new Orboni_GiveWP_Api($secret, true);
             $session = $api->get_session($id);
             if (is_wp_error($session)) {
                 // Orboni has no such page: nothing can be paid on it. Otherwise it is not closed

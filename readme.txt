@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, donations, usdt, bitcoin
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.3
+Stable tag: 1.0.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -100,6 +100,9 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. A donation paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.4 =
+* While Orboni cannot be reached, cancelling, trashing or deleting donations, one or many, no longer waits for Orboni donation after donation (up to 40 seconds each): each payment page is asked once, with a five-second wait, and once Orboni does not answer, the rest of that request's pages are not asked. Each page left unread gets its note (a deleted donation, its log line), asking you to check it in the Orboni dashboard; none is ever closed unread.
 
 = 1.0.3 =
 * A donor who comes back from the payment page before paying is sent to that page again, instead of the donation's receipt. The return and cancel addresses name the payment page, and Cancel closes that page only.

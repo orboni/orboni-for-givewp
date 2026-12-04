@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for GiveWP
  * Plugin URI:        https://orboni.com/docs/givewp
  * Description:       Accept crypto donations — USDT, USDC, BTC, ETH and more — straight to your own wallets. Orboni never holds your money.
- * Version:           1.0.3
+ * Version:           1.0.4
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  give
@@ -16,7 +16,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_GIVEWP_VERSION', '1.0.3');
+define('ORBONI_GIVEWP_VERSION', '1.0.4');
 define('ORBONI_GIVEWP_FILE', __FILE__);
 define('ORBONI_GIVEWP_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_GIVEWP_URL', plugin_dir_url(__FILE__));
