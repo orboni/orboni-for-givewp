@@ -352,7 +352,11 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
         return preg_match('#^https?://#i', $url) === 1 ? esc_url_raw($url) : '';
     }
 
-    /** At most `$max` characters, cut at a word with an ellipsis. */
+    /**
+     * At most `$max` characters, cut at a word with an ellipsis. Only the
+     * multibyte functions WordPress provides without mbstring
+     * (`mb_strlen()`, `mb_substr()`); the space looked for is one byte.
+     */
     private static function fit($text, $max)
     {
         $text = trim((string) preg_replace('/\s+/u', ' ', wp_strip_all_tags((string) $text)), " \t\n\r\0\x0B");
@@ -360,9 +364,9 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
             return $text;
         }
         $cut = mb_substr($text, 0, $max - 1);
-        $space = mb_strrpos($cut, ' ');
-        if ($space !== false && $space > $max / 2) {
-            $cut = mb_substr($cut, 0, $space);
+        $space = strrpos($cut, ' ');
+        if ($space !== false && mb_strlen(substr($cut, 0, $space)) > $max / 2) {
+            $cut = substr($cut, 0, $space);
         }
 
         return rtrim($cut, ' ,.;:').'…';
