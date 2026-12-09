@@ -29,3 +29,8 @@ if (function_exists('as_unschedule_all_actions')) {
     as_unschedule_all_actions('orboni_givewp_check_donation');
 }
 wp_unschedule_hook('orboni_givewp_check_donation');
+
+// The locks an interrupted request left. The donations keep their meta. This site's only: on a multisite network, each site has its own.
+global $wpdb;
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the locks are kept outside the options' cache.
+$wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like('orboni_givewp_lock_').'%'));

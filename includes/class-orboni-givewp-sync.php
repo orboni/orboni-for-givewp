@@ -24,6 +24,15 @@ defined('ABSPATH') || exit;
  * - expired with nothing paid → Abandoned, while the donation still waits;
  * - the donor's "Cancel and go back" with nothing paid and no coin chosen
  *   → Cancelled;
+ * - cancelled otherwise, in the trash or deleted → its page, while it can
+ *   still be paid with no money on its way, is closed at Orboni ({@see
+ *   close_page()}); one with a coin chosen on it, when the charity did not
+ *   cancel it, an hour after its end ({@see close_spared()});
+ * - money on the page of a donation that no longer waits for it → a note,
+ *   and one email when something is to be done ({@see not_waiting()});
+ * - a paid donation set back by a stale donation screen or another change
+ *   → a note and one email ({@see set_back()}); GiveWP's weekly clean-up
+ *   never abandons it ({@see keep_paid()});
  * - a completed donation is taken back only when Orboni says money that paid
  *   it left the chain: the webhook says it (`payment_reversed`), and so does
  *   the session (`review_reason`), in case that was lost. Revoked, until the
@@ -60,6 +69,15 @@ class Orboni_GiveWP_Sync
 
     /** The page the donor's Cancel left as it was for the coin chosen on it, said once. */
     public const META_SPARED = '_orboni_spared';
+
+    /** Seconds after its end that a page with a coin chosen is spared from a cancel that is not the charity's own: a transfer sent from an exchange may take that long to be seen. */
+    private const COIN_SECONDS = 3600;
+
+    /** The page a cancel that was not the charity's own left open for the coin chosen on it, with its end: a read-back closes it an hour after it ({@see close_spared()}). */
+    public const META_CANCEL_SPARED = '_orboni_cancel_spared';
+
+    /** What the donation's screen posts as the status it was opened with: GiveWP's own form posts only the status chosen ({@see shown_status_field()}). */
+    public const SHOWN_STATUS = 'orboni_shown_status';
 
     public const EVENTS_KEPT = 30;
 
@@ -139,6 +157,9 @@ class Orboni_GiveWP_Sync
     /** @var bool a save of GiveWP 4.x's donation screen, through its REST route */
     private static $screen_save = false;
 
+    /** @var bool whether an action of Action Scheduler's is running in this request ({@see by_store()}) */
+    private static $in_queue = false;
+
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
         'tron' => 'TRON', 'ethereum' => 'Ethereum', 'bsc' => 'BNB Chain', 'solana' => 'Solana', 'ton' => 'TON',
@@ -155,6 +176,16 @@ class Orboni_GiveWP_Sync
         // A paid donation set back, as a donation screen opened before the payment and saved after it does.
         add_action('give_update_payment_status', [self::class, 'set_back'], 10, 3);
         add_filter('rest_request_before_callbacks', [self::class, 'screen_save'], 10, 3);
+        // The older donation screen: the status it was opened with, which GiveWP's own form does not post.
+        add_action('give_view_donation_details_form_top', [self::class, 'shown_status_field']);
+        // Out of Cancelled: the page kept open for its coin is no longer its to close.
+        add_action('give_update_payment_status', [self::class, 'taken_up'], 10, 3);
+        // GiveWP's weekly clean-up of week-old pending donations (3.0 and 4.x alike).
+        add_filter('give_should_update_payment_status', [self::class, 'keep_paid'], 10, 3);
+        // An action of Action Scheduler's running (its runner may carry an admin's cookies): {@see by_store()}.
+        add_action('action_scheduler_begin_execute', [self::class, 'in_queue']);
+        add_action('action_scheduler_after_execute', [self::class, 'out_of_queue']);
+        add_action('action_scheduler_failed_execution', [self::class, 'out_of_queue']);
         // GiveWP 4.6's own trash (the donations list, its REST API) saves no status through the model.
         add_action('givewp_donation_trashed', [self::class, 'trashed']);
         // Deleted for good, while its meta is still there: the model's way, then GiveWP's older one.
@@ -601,19 +632,24 @@ class Orboni_GiveWP_Sync
         }
     }
 
-    /** A scheduled read-back. */
+    /** A scheduled read-back; then the page a cancel left open for its coin. */
     public static function check($donation_id)
     {
         $id = (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION);
         if ($id !== '' && Orboni_GiveWP_Settings::key_for_session($id) !== '') {
             self::sync((int) $donation_id);
+            self::close_spared((int) $donation_id);
         }
     }
 
     /**
      * A donation cancelled (by an admin, the donor's back link once the page
      * ran out, another plugin) or put in the trash through its model: its
-     * page is closed ({@see close_page()}).
+     * page is closed ({@see close_page()}). A cancel that is not the
+     * charity's own ({@see by_store()}: another plugin's scheduled work, a
+     * request of someone who may not edit donations) leaves a page with a
+     * coin chosen on it open for a while ({@see coin_waits()}); the donor's
+     * own Cancel never cancels a donation with such a page ({@see give_up()}).
      *
      * @param  int  $donation_id
      * @param  string  $status  the donation's new status
@@ -621,20 +657,121 @@ class Orboni_GiveWP_Sync
     public static function cancelled($donation_id, $status)
     {
         if (in_array($status, [DonationStatus::CANCELLED, 'trash'], true)) {
-            self::close_page((int) $donation_id, (string) $status, true);
+            self::close_page((int) $donation_id, (string) $status, true, $status === 'trash' || self::by_store());
         }
     }
 
     /**
+     * Out of Cancelled (paid on its page, or taken up again by hand): the
+     * page a cancel left open for its coin is no longer its to close ({@see
+     * close_spared()}).
+     *
+     * @param  int  $donation_id
+     * @param  string  $status  the donation's new status
+     * @param  string  $old  the one it had
+     */
+    public static function taken_up($donation_id, $status, $old)
+    {
+        if ((string) $old !== DonationStatus::CANCELLED || (string) $status === DonationStatus::CANCELLED) {
+            return;
+        }
+        try {
+            self::forget($donation_id);
+            if (self::meta($donation_id, self::META_CANCEL_SPARED)) {
+                give_delete_meta((int) $donation_id, self::META_CANCEL_SPARED);
+            }
+        } catch (Throwable $e) {
+            // A listener of GiveWP's: the change itself goes on, and close_spared() checks the status again.
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: the page its cancel left open could not be let go: %s', (int) $donation_id, $e->getMessage()), ['donation_id' => (int) $donation_id]);
+        }
+    }
+
+    /**
+     * GiveWP's weekly clean-up abandons every pending donation a week old:
+     * never one this plugin paid, or is recording or taking back the payment
+     * of, which a stale donation screen or a change by hand may have set
+     * back to Pending ({@see set_back()} says so): abandoned, it would read
+     * as a donation the donor gave up.
+     *
+     * @param  bool  $change
+     * @param  int  $donation_id
+     * @param  string  $status  the new status
+     * @return bool
+     */
+    public static function keep_paid($change, $donation_id, $status)
+    {
+        if (! $change || (string) $status !== DonationStatus::ABANDONED || ! doing_action('give_weekly_scheduled_events')) {
+            return $change;
+        }
+        self::forget($donation_id);
+        if (in_array((string) self::meta($donation_id, self::META_STEP), [self::PAYING, self::PAYING_AGAIN, self::PAID, self::REVERSING], true)) {
+            Orboni_GiveWP_Log::info(sprintf('Donation %d: paid with crypto, so GiveWP\'s weekly clean-up does not abandon it.', (int) $donation_id), ['donation_id' => (int) $donation_id]);
+
+            return false;
+        }
+
+        return $change;
+    }
+
+    /**
+     * Inside GiveWP's older donation screen, the status it shows as it is
+     * drawn: GiveWP's form posts only the status chosen, so its save could
+     * not tell a screen opened before a payment from a change made on
+     * purpose ({@see set_back()}). Only on a donation with an Orboni page.
+     *
+     * @param  int  $donation_id
+     */
+    public static function shown_status_field($donation_id)
+    {
+        $status = get_post_status((int) $donation_id);
+        if (is_string($status) && (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION) !== '') {
+            echo '<input type="hidden" name="'.esc_attr(self::SHOWN_STATUS).'" value="'.esc_attr($status).'"/>';
+        }
+    }
+
+    /** The status the donation's screen was opened with, as it posts it ({@see shown_status_field()}); an empty string when it posts none. */
+    private static function shown_status()
+    {
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- read inside the donation screen's own save, which checked its nonce first.
+        return isset($_POST[self::SHOWN_STATUS]) && is_string($_POST[self::SHOWN_STATUS]) ? sanitize_key(wp_unslash($_POST[self::SHOWN_STATUS])) : '';
+    }
+
+    /** An action of Action Scheduler's begins: {@see by_store()}. */
+    public static function in_queue()
+    {
+        self::$in_queue = true;
+    }
+
+    /** An action of Action Scheduler's ended, or failed. */
+    public static function out_of_queue()
+    {
+        self::$in_queue = false;
+    }
+
+    /**
+     * A change the charity made itself: by someone who may edit donations,
+     * on a request of their own. Never WP-Cron's or Action Scheduler's work
+     * (another plugin's): their runner may carry the cookies of whoever's
+     * visit started it, an admin's too.
+     */
+    private static function by_store()
+    {
+        return current_user_can('edit_give_payments') && ! wp_doing_cron() && ! self::$in_queue;
+    }
+
+    /**
      * A donation its payment completed, moved by someone else to a status
-     * that is not paid: a donation screen opened before the payment and
-     * saved after it sets back the status it showed, and only that save is
-     * said to be one; another change (another plugin, an update on purpose)
-     * is said to be one. Nothing is changed back: a note says so, and the
-     * site's admin gets one email. Not
-     * Refunded, Revoked or the trash, which nobody sets by mistake, and not
-     * this plugin's own change after money left the chain, made while its
-     * step says so.
+     * that is not paid. GiveWP's older donation screen posts the status it
+     * was opened with ({@see shown_status_field()}): one opened before the
+     * payment and saved after it sets back the status it showed, and only
+     * that save is said to be a stale one, asking to set it back; a save of
+     * a screen opened after the payment, one that posts no such status, and
+     * GiveWP 4.x's own screen, which posts none, are said to be a change on
+     * its screen; any other change (another plugin, an update on purpose) is
+     * said to be one. Nothing is changed back: a note says so, and the
+     * site's admin gets one email. Not Refunded, Revoked or the trash, which
+     * nobody sets by mistake, and not this plugin's own change after money
+     * left the chain, made while its step says so.
      *
      * @param  int  $donation_id
      * @param  string  $status  the donation's new status
@@ -653,15 +790,30 @@ class Orboni_GiveWP_Sync
             if ((string) self::meta($donation_id, self::META_STEP) !== self::PAID || $paid_by !== (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION)) {
                 return;
             }
-            // GiveWP's donation screen, saved: the older one (3.x and 4.x) and 4.x's own, through its REST route.
-            if (doing_action('give_update_payment_details') || self::$screen_save) {
+            // GiveWP's donation screen, saved: the older one (3.x and 4.x) and 4.x's own, through its REST route. The older one
+            // posts the status chosen, and the plugin's field the status it was opened with: another than the donation had means
+            // it was opened before the payment. 4.x's route posts none of its own.
+            $screen = doing_action('give_update_payment_details') || self::$screen_save;
+            $shown = doing_action('give_update_payment_details') ? self::shown_status() : '';
+            if ($shown !== '' && $shown !== DonationStatus::COMPLETE) {
+                $kind = 'set_back';
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the donation's new status, e.g. "Pending", 3: the status its screen showed, e.g. "Pending" */
+                    __('This donation was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by its screen, which was opened while the donation was %3$s, before the payment, and saved after it. If that was not meant, set it back to Completed.', 'orboni-for-givewp'),
+                    $paid_by,
+                    DonationStatus::labels()[$status] ?? $status,
+                    DonationStatus::labels()[$shown] ?? $shown
+                );
+            } elseif ($screen) {
+                $kind = 'set_on_screen';
                 $text = sprintf(
                     /* translators: 1: Orboni checkout session id, 2: the donation's new status, e.g. "Pending" */
-                    __('This donation was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s on its screen. If that was not meant (a donation screen opened before the payment and saved after it sets back the status it showed), set it back to Completed.', 'orboni-for-givewp'),
+                    __('This donation was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s on its screen.', 'orboni-for-givewp'),
                     $paid_by,
                     DonationStatus::labels()[$status] ?? $status
                 );
             } else {
+                $kind = 'set_elsewhere';
                 $text = sprintf(
                     /* translators: 1: Orboni checkout session id, 2: the donation's new status, e.g. "Pending" */
                     __('This donation was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by another change than its screen (another plugin, or a change made on purpose). Check that it should not be Completed.', 'orboni-for-givewp'),
@@ -670,7 +822,8 @@ class Orboni_GiveWP_Sync
                 );
             }
             self::note($donation_id, $text);
-            self::alert($donation_id, 'set_back:'.$paid_by.':'.$status, $text);
+            // Each kind its own email: a change on its screen said first never keeps a stale save's from being sent.
+            self::alert($donation_id, $kind.':'.$paid_by.':'.$status, $text);
         } catch (Throwable $e) {
             // A listener of GiveWP's: the change itself goes on.
             Orboni_GiveWP_Log::error(sprintf('Donation %d: set to %s after it was paid, but that could not be noted: %s', $donation_id, $status, $e->getMessage()), ['donation_id' => $donation_id]);
@@ -778,10 +931,16 @@ class Orboni_GiveWP_Sync
      * once Orboni is not reached, no other donation of that request is
      * asked, and each one left unread gets its note (or its log line).
      *
+     * A cancel that is not the charity's own ({@see by_store()}) leaves a
+     * page with a coin chosen on it open while it is open and for an hour
+     * after its end: the donor may have sent the payment from an exchange. A
+     * note says so, and a read-back closes it then ({@see close_spared()}).
+     *
      * @param  string  $why  the donation's new status, or "deleted"
      * @param  bool  $noted  whether the donation takes a note: not while it is deleted
+     * @param  bool  $by_store  whether the charity did it ({@see by_store()}), or it is the trash or a delete
      */
-    private static function close_page($donation_id, $why, $noted)
+    private static function close_page($donation_id, $why, $noted, $by_store = true)
     {
         $id = (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION);
         $secret = $id !== '' ? Orboni_GiveWP_Settings::key_for_session($id) : '';
@@ -833,6 +992,32 @@ class Orboni_GiveWP_Sync
             if (! self::payable($session)) {
                 return;
             }
+            if (! $by_store && self::coin_waits($session)) {
+                // Kept with its end: a read-back looks at it when it should have run out, and closes it an hour after.
+                $ends = self::spare_end($session);
+                self::set_meta($donation_id, self::META_CANCEL_SPARED, [$id => $ends]);
+                self::forget($donation_id);
+                $kept = self::meta($donation_id, self::META_CANCEL_SPARED);
+                if (! is_array($kept) || ! isset($kept[$id])) {
+                    Orboni_GiveWP_Log::error(sprintf('Donation %d: %s, but a coin is chosen on session %s, so it was left open; its end could not be kept, so it is not closed an hour after it.', $donation_id, $why, $id), ['donation_id' => $donation_id]);
+                    self::note($donation_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This donation was cancelled, but a coin was chosen on its Orboni payment page %s, so the page was left open: the donor may have sent the payment from an exchange, and a payment that arrives on it still completes this donation. It could not be kept to close later: close it in the Orboni dashboard an hour after its end, unless money is on its way on it.', 'orboni-for-givewp'),
+                        $id
+                    ));
+
+                    return;
+                }
+                Orboni_GiveWP_Log::info(sprintf('Donation %d: %s, but a coin is chosen on session %s; it is closed an hour after its end.', $donation_id, $why, $id), ['donation_id' => $donation_id]);
+                self::note($donation_id, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('This donation was cancelled, but a coin was chosen on its Orboni payment page %s, so the page was left open for now: the donor may have sent the payment from an exchange, and a payment that arrives on it still completes this donation. An hour after the page\'s end it is closed, unless money is on its way on it.', 'orboni-for-givewp'),
+                    $id
+                ));
+                self::add_check($donation_id, self::spare_look($ends));
+
+                return;
+            }
 
             $session = $api->expire_session($id);
             if (is_wp_error($session)) {
@@ -866,6 +1051,168 @@ class Orboni_GiveWP_Sync
             // A listener of GiveWP's: the change itself goes on.
             Orboni_GiveWP_Log::error(sprintf('Donation %d: %s, but its page was not closed: %s', $donation_id, $why, $e->getMessage()), ['donation_id' => $donation_id]);
         }
+    }
+
+    /**
+     * The page a cancel that was not the charity's own left open for the
+     * coin chosen on it ({@see close_page()}), with its end. A read-back
+     * that finds it past that end reads it, under the donation's lock, while
+     * the donation is still Cancelled. Still open, held by Orboni past its
+     * time (a network it cannot read), it is looked at again a quarter of an
+     * hour later, and its end is kept as that look ({@see spare_end()}):
+     * when that look finds it run out, it ran out before then. Run out, it
+     * waits until an hour after the later of that end and Orboni's, then it
+     * is closed while it is this donation's, nothing is paid or on its way on
+     * it, and Orboni could still complete a payment on it ({@see payable()}).
+     * Money on it leaves it open, as a cancel does. One Orboni could not be
+     * read about, or would not close, is tried again a quarter of an hour
+     * later. Past LATE_HOURS after its end it is let go: Orboni completes
+     * nothing on it any more.
+     */
+    private static function close_spared($donation_id)
+    {
+        $donation_id = (int) $donation_id;
+        try {
+            $donation = self::fresh($donation_id);
+            $spared = $donation ? self::meta($donation_id, self::META_CANCEL_SPARED) : [];
+        } catch (Throwable $e) {
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: the page left open for its coin could not be read: %s', $donation_id, $e->getMessage()), ['donation_id' => $donation_id]);
+            self::check_again($donation_id);
+
+            return;
+        }
+        if (! is_array($spared) || $spared === []) {
+            return;
+        }
+        $lock = 'orboni_givewp_lock_'.$donation_id;
+        if (! Orboni_GiveWP_Lock::take($lock)) {
+            self::check_again($donation_id);
+
+            return;
+        }
+        try {
+            $donation = self::fresh($donation_id);
+            $spared = $donation ? self::meta($donation_id, self::META_CANCEL_SPARED) : [];
+            if (! $donation || ! is_array($spared)) {
+                return;
+            }
+            $left = [];
+            $retry = false;
+            foreach ($spared as $id => $ends) {
+                $id = (string) $id;
+                $ends = (int) $ends;
+                $secret = Orboni_GiveWP_Settings::key_for_session($id);
+                if ($donation->status->getValue() !== DonationStatus::CANCELLED || $ends < time() - self::LATE_HOURS * HOUR_IN_SECONDS || $secret === '') {
+                    continue;
+                }
+                if ($ends > time()) {
+                    // Not run out yet, as far as anyone knows: nothing to look at.
+                    $left[$id] = $ends;
+
+                    continue;
+                }
+                $api = new Orboni_GiveWP_Api($secret, true);
+                $session = $api->get_session($id);
+                if (is_wp_error($session)) {
+                    if (! self::not_found($session)) {
+                        Orboni_GiveWP_Log::error(sprintf('Donation %d: session %s, left open for its coin, could not be read to close it: %s', $donation_id, $id, $session->get_error_message()), ['donation_id' => $donation_id]);
+                        $left[$id] = $ends;
+                        $retry = true;
+                    }
+
+                    continue;
+                }
+                if (! self::belongs($donation_id, $session)) {
+                    continue;
+                }
+                if (($session['status'] ?? '') === 'open') {
+                    $left[$id] = max($ends, self::spare_end($session));
+
+                    continue;
+                }
+                // The later of its end as kept (it was seen open until then) and Orboni's.
+                $ends = max($ends, (int) ($session['expires_at'] ?? 0));
+                if ($ends + self::COIN_SECONDS > time()) {
+                    $left[$id] = $ends;
+
+                    continue;
+                }
+                if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! self::payable($session)) {
+                    continue;
+                }
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    if (! self::not_found($closed)) {
+                        Orboni_GiveWP_Log::error(sprintf('Donation %d: session %s, left open for its coin, could not be closed: %s', $donation_id, $id, $closed->get_error_message()), ['donation_id' => $donation_id]);
+                        $left[$id] = $ends;
+                        $retry = true;
+                    }
+
+                    continue;
+                }
+                // Orboni answers a page it would not close as it is: only closed_at says it was.
+                if (! empty($closed['closed_at'])) {
+                    Orboni_GiveWP_Log::info(sprintf('Donation %d: session %s, left open for its coin, closed an hour after its end.', $donation_id, $id), ['donation_id' => $donation_id]);
+                    self::note($donation_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('Its Orboni payment page %s, left open for the coin chosen on it when this donation was cancelled, is closed now, an hour after its end: money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-givewp'),
+                        $id
+                    ));
+                }
+            }
+            if ($left !== $spared) {
+                if ($left === []) {
+                    give_delete_meta($donation_id, self::META_CANCEL_SPARED);
+                } else {
+                    self::set_meta($donation_id, self::META_CANCEL_SPARED, $left);
+                }
+            }
+            if ($left !== []) {
+                $next = min(array_map([self::class, 'spare_look'], $left));
+                // Never sooner than CHECK_AGAIN minutes after a read or close that failed, nor in a loop.
+                self::add_check($donation_id, max($next, time() + ($retry ? self::CHECK_AGAIN * MINUTE_IN_SECONDS : MINUTE_IN_SECONDS)));
+            }
+        } catch (Throwable $e) {
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: the page left open for its coin was not closed: %s', $donation_id, $e->getMessage()), ['donation_id' => $donation_id]);
+            self::check_again($donation_id);
+        } finally {
+            Orboni_GiveWP_Lock::release($lock);
+        }
+    }
+
+    /**
+     * A page with a coin chosen, left open by a cancel: when it ends, as
+     * kept. Orboni's end while it is open before it; one Orboni still shows
+     * open past its time (a network it cannot read) is open at least until it
+     * is looked at again, CHECK_AGAIN minutes on, so the hour after it counts
+     * from no sooner than it ran out.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function spare_end(array $session)
+    {
+        $ends = (int) ($session['expires_at'] ?? 0);
+
+        return ($session['status'] ?? '') === 'open' && $ends <= time() ? time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS : $ends;
+    }
+
+    /** When a page a cancel left open is to be looked at: at its end while that is ahead, an hour after it once it is past. */
+    private static function spare_look($ends)
+    {
+        return (int) $ends > time() ? (int) $ends : (int) $ends + self::COIN_SECONDS;
+    }
+
+    /**
+     * A page with a coin chosen on it, open or ended less than an hour ago
+     * (COIN_SECONDS): an address was shown, and a transfer sent from an
+     * exchange may not be seen yet.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function coin_waits(array $session)
+    {
+        return ! empty($session['payment'])
+            && (($session['status'] ?? '') === 'open' || (int) ($session['expires_at'] ?? 0) > time() - self::COIN_SECONDS);
     }
 
     /**
@@ -1158,8 +1505,9 @@ class Orboni_GiveWP_Sync
      * be done (held, or part paid that will not complete it). Part paid on
      * the open page of a donation completed by hand with no transaction is
      * said as such: the page asks for the rest, and a payment in full there
-     * is recorded as its payment. Its state is kept, so the note is not
-     * written again.
+     * is recorded as its payment. When that money then leaves the chain or
+     * never confirms, a note says so, with one email, and how the donation
+     * stands. Its state is kept, so the note is not written again.
      *
      * @param  array<string, mixed>  $session
      */
@@ -1172,6 +1520,21 @@ class Orboni_GiveWP_Sync
         $label = DonationStatus::labels()[$status] ?? $status;
         // Completed by hand, with no transaction: a payment in full on its page is still recorded as its own ({@see apply()}).
         $waits = $status === DonationStatus::COMPLETE && $donation->gatewayId === Orboni_GiveWP_Gateway::ID && (string) $donation->gatewayTransactionId === '';
+        // Refunded, revoked or in the trash: a donation nobody is to be paid for any more.
+        $done = $status !== DonationStatus::COMPLETE;
+        [$was_id, $was_status, $was] = explode(':', (string) self::meta($donation_id, self::META_STATE)) + ['', '', ''];
+        if ($payment === 'unpaid' && $was_id === $id && self::has_money(['payment_status' => $was])) {
+            // What was on the page left the chain or never confirmed: said, and nothing more to look for there.
+            $said = sprintf(
+                /* translators: %s: Orboni checkout session id */
+                __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-givewp'),
+                $id
+            ).' '.($waits
+                ? __('Nothing was recorded for it on this donation.', 'orboni-for-givewp')
+                : __('This donation does not wait for it: nothing is to be sent back for it.', 'orboni-for-givewp'));
+            self::note($donation_id, $said);
+            self::alert($donation_id, 'vanished:'.$id.':'.$was, $said);
+        }
         $kind = static function ($status, $payment) use ($waits) {
             switch ($payment) {
                 case 'processing':
@@ -1184,7 +1547,6 @@ class Orboni_GiveWP_Sync
 
             return '';
         };
-        [$was_id, $was_status, $was] = explode(':', (string) self::meta($donation_id, self::META_STATE)) + ['', '', ''];
         $now = $kind((string) ($session['status'] ?? ''), $payment);
         // Said once a kind: part paid while the page was open, then when it closed, is said again only when it changes what to do.
         if ($now !== '' && ($was_id !== $id || $kind($was_status, $was) !== $now)) {
@@ -1195,9 +1557,16 @@ class Orboni_GiveWP_Sync
                     $id,
                     $label
                 );
-            } elseif ($now === 'moving') {
+            } elseif ($now === 'moving' && $done) {
                 $text = sprintf(
                     /* translators: 1: Orboni checkout session id, 2: the donation's status, e.g. "Refunded" */
+                    __('A payment is on its way to Orboni payment page %1$s of this donation, which is already %2$s. It does not complete this donation: once it is final, a note here says so.', 'orboni-for-givewp'),
+                    $id,
+                    $label
+                );
+            } elseif ($now === 'moving') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the donation's status, e.g. "Completed" */
                     __('A payment is on its way to Orboni payment page %1$s of this donation, which is already %2$s. The donation is left as it is: if that payment completes, check whether the donor also gave another way before sending anything back.', 'orboni-for-givewp'),
                     $id,
                     $label
@@ -1210,9 +1579,17 @@ class Orboni_GiveWP_Sync
                     $label,
                     self::money($session, 'amount_received')
                 );
-            } elseif ($now === 'held') {
+            } elseif ($now === 'held' && $done) {
                 $text = sprintf(
                     /* translators: 1: Orboni checkout session id, 2: the donation's status, e.g. "Refunded", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this donation, which is already %2$s: %3$s, held for your review in the Orboni dashboard. This donation no longer waits for a payment: decide there, and send it back to the donor from your wallet.', 'orboni-for-givewp'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'held') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the donation's status, e.g. "Completed", 3: the amount received, with its currency */
                     __('Money arrived on Orboni payment page %1$s of this donation, which is already %2$s: %3$s, held for your review in the Orboni dashboard. The donation is left as it is: decide there, and send it back to the donor from your wallet if they gave twice.', 'orboni-for-givewp'),
                     $id,
                     $label,
@@ -1254,14 +1631,25 @@ class Orboni_GiveWP_Sync
      */
     private static function left_alone(Donation $donation, array $session)
     {
-        self::note($donation->id, sprintf(
+        $text = sprintf(
             /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the donation's status, e.g. "Refunded" */
             __('Orboni shows session %1$s paid in full (%2$s received), but this donation is already %3$s. It was left as it is: check whether the donor also gave another way before sending anything back.', 'orboni-for-givewp'),
             (string) $session['id'],
             self::money($session, 'amount_received'),
             $donation->status->label()
-        ));
+        );
+        if ($donation->status->getValue() !== DonationStatus::COMPLETE) {
+            $text = sprintf(
+                /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the donation's status, e.g. "Refunded" */
+                __('Orboni shows session %1$s paid in full (%2$s received), but this donation is already %3$s. It was left as it is: send the money back to the donor from your wallet, or record the payment by hand.', 'orboni-for-givewp'),
+                (string) $session['id'],
+                self::money($session, 'amount_received'),
+                $donation->status->label()
+            );
+        }
+        self::note($donation->id, $text);
         Orboni_GiveWP_Log::error(sprintf('Donation %d: session %s was paid while it was %s.', $donation->id, $session['id'], $donation->status->getValue()), ['donation_id' => $donation->id]);
+        self::alert($donation->id, 'alone:'.$session['id'], $text);
     }
 
     /**
@@ -1545,11 +1933,13 @@ class Orboni_GiveWP_Sync
         }
 
         if ($event === self::EXTRA) {
-            self::note($donation_id, sprintf(
+            $text = sprintf(
                 /* translators: %s: the amount received in all, with its currency */
                 __('More money arrived after this donation was paid: %s received in all. Orboni does not complete a donation twice; send the difference back from your wallet if the donor asks.', 'orboni-for-givewp'),
                 self::money($session, 'amount_received')
-            ));
+            );
+            self::note($donation_id, $text);
+            self::alert($donation_id, 'extra:'.$id, $text);
         }
     }
 

@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, donations, usdt, bitcoin
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.5
+Stable tag: 1.0.6
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -35,9 +35,9 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 
 * Underpaid payments, and payments held for your review, leave the donation in Processing with a note. If that money, a payment on its way, or one short of an amount raised since, then leaves the chain or is never confirmed, the donation is Pending again, or Abandoned once its page has run out, and you get an email. A donation whose payment leaves the chain is Revoked and taken off GiveWP's totals until it is paid again. An overpaid donation is completed, and its note says how much arrived.
 * GiveWP's test mode uses your Orboni test key: try the whole flow, simulate a payment, and switch test mode off to take real donations.
-* A donation you cancel, put in the trash or delete has its payment page closed at Orboni while it could still be paid, so money sent to it later is held for your review instead of completing the donation. A page with a payment already on its way is left open, and a note asks you to check it in the Orboni dashboard.
-* A paid donation set back to another status gets a note and an email: from its screen, as one opened before the payment and saved after it does, asking you to set it back; by another change, asking you to check it.
-* Money on its way, held for your review or part paid for a donation you have already completed by hand, refunded or put in the trash is noted on the donation, which is left as it is; money held, or part paid that will not complete it, also emails you. Part of a payment on the page of a donation you completed by hand is said as such: the page asks for the rest, and a payment in full there is recorded as the donation's payment.
+* A donation you cancel, put in the trash or delete has its payment page closed at Orboni while it could still be paid, so money sent to it later is held for your review instead of completing the donation. A page with a payment already on its way is left open, and a note asks you to check it in the Orboni dashboard. When a donation is cancelled by anything but someone who manages your donations (another plugin's scheduled task, say), a page where the donor has chosen a coin stays open, with a note, and is closed an hour after its end unless money is on its way on it.
+* A donation paid through Orboni and then set back to another status gets a note and an email: saved from GiveWP's classic donation screen opened before the payment, asking you to set it back; changed on its screen otherwise, saying so; by another change, asking you to check it. GiveWP's weekly clean-up of week-old pending donations never abandons such a donation.
+* Money on its way, held for your review or part paid for a donation you have already completed by hand, refunded or put in the trash is noted on the donation, which is left as it is; money held, or part paid that will not complete it, also emails you, and so does that money leaving the chain or never being confirmed. A payment in full on a donation already completed another way, refunded or in the trash leaves it as it is, with a note and an email. More money after a donation was paid gets a note and an email too. Part of a payment on the page of a donation you completed by hand is said as such: the page asks for the rest, and a payment in full there is recorded as the donation's payment.
 * Works with the visual form builder's forms and with GiveWP's option-based forms.
 
 Your site can take donations in US dollars, euros, pounds, Swiss francs, złoty, Czech koruna, forints, lei, Danish, Swedish and Norwegian kroner, Icelandic krónur, lira, yen, won, yuan, Hong Kong and Singapore dollars, rupees, rupiah, ringgit, pesos (Philippine and Mexican), baht, shekels, Australian, New Zealand and Canadian dollars, reais, rand, hryvnias, Argentine and Chilean pesos, dirhams, riyals, Taiwan dollars and đồng. Orboni turns the amount into dollars at the rate of the day (the European Central Bank's, or the market's for a currency the ECB does not publish), and the donor pays that in the coin they pick. A payment is worth at least $1.
@@ -88,7 +88,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a donor presses Donate with "Crypto"**, the plugin sends Orboni the donation's amount and currency, the form's title, the donation's number, your site's name, the donor's email address, the donor's language, the addresses to return the donor to, the donation's and the form's ids and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the donor a receipt.
-* **When the donor returns or cancels, when a webhook arrives, and in scheduled checks: after the payment page is opened and for a day after it expires, for two weeks while a payment is on its way or held for review, for two days after a payment, and again after one that could not be done**, the plugin asks Orboni for the payment's status by its session id; when the donor cancels with nothing paid and no coin chosen, it asks Orboni to close the page. **When a donation is cancelled, put in the trash or deleted**, the plugin reads its payment page (not one it last saw paid, or run out more than a day ago) and asks Orboni to close it if it could still be paid and no payment is on its way on it.
+* **When the donor returns or cancels, when a webhook arrives, and in scheduled checks: after the payment page is opened and for a day after it expires, for two weeks while a payment is on its way or held for review, for two days after a payment, and again after one that could not be done**, the plugin asks Orboni for the payment's status by its session id; when the donor cancels with nothing paid and no coin chosen, it asks Orboni to close the page. **When a donation is cancelled, put in the trash or deleted**, the plugin reads its payment page (not one it last saw paid, or run out more than a day ago) and asks Orboni to close it if it could still be paid and no payment is on its way on it. A page it left open then for the coin chosen on it is read again at its end, and asked to close an hour after it, while the donation is still Cancelled and nothing is paid or on its way on that page.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-givewp/v1/webhook`, signed with your endpoint's secret.
 * The donor pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -102,6 +102,15 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. A donation paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.6 =
+* A donation paid through Orboni and then set back to Pending (by a donation screen opened before the payment, say) is no longer abandoned by GiveWP's weekly clean-up of week-old pending donations.
+* A change made on a paid donation's screen is told apart: GiveWP's classic donation screen opened before the payment and saved after it asks you to set the donation back; one opened after the payment, and GiveWP 4's new donation screen, get a note and an email saying that the status was changed there.
+* When a donation is cancelled by anything but someone who manages your donations (another plugin's scheduled task, a visitor's request), a payment page where the donor has chosen a coin is no longer closed at once: it stays open, with a note, since the donor may have sent the payment from an exchange, and is closed an hour after its end unless money is on its way on it. A donation you cancel still has the page closed.
+* Money on its way, held for your review or part paid on the page of a donation you completed by hand, refunded or put in the trash, that then leaves the chain or is never confirmed, is now noted, with an email.
+* A refunded donation, or one in the trash, gets the notes of a donation that no longer waits for a payment. A payment in full on the page of a donation already completed another way, refunded or put in the trash now emails you too; for a refunded one, or one in the trash, its note asks you to send the money back or record the payment by hand.
+* More money arriving after a donation was paid now emails you too, once for its payment page, besides the note on the donation.
+* Uninstalling also removes the donations' locks.
 
 = 1.0.5 =
 * When money that was on its way, held for your review, part paid, or paid short of an amount raised since, leaves the chain or is never confirmed, the donation no longer stays in Processing for good: it is Pending again, or Abandoned once its payment page has run out. A note says what happened, and you get an email.
