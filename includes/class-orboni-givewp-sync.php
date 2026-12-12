@@ -76,6 +76,13 @@ class Orboni_GiveWP_Sync
     /** The page a cancel that was not the charity's own left open for the coin chosen on it, with its end: a read-back closes it an hour after it ({@see close_spared()}). */
     public const META_CANCEL_SPARED = '_orboni_cancel_spared';
 
+    /**
+     * The donation's page, run out unpaid while the coin chosen on it may
+     * still bring the payment ({@see coin_holds()}): judged again at its next
+     * read, with its end as last known: ["page" => id, "ends" => time].
+     */
+    public const META_HELD = '_orboni_held';
+
     /** What the donation's screen posts as the status it was opened with: GiveWP's own form posts only the status chosen ({@see shown_status_field()}). */
     public const SHOWN_STATUS = 'orboni_shown_status';
 
@@ -868,7 +875,7 @@ class Orboni_GiveWP_Sync
         self::set_meta($donation_id, self::META_ALERTED, $alerted);
 
         try {
-            wp_mail((string) get_option('admin_email'), sprintf(
+            $sent = wp_mail((string) get_option('admin_email'), sprintf(
                 /* translators: 1: site name, 2: donation number */
                 __('[%1$s] A crypto donation needs your attention: donation %2$s', 'orboni-for-givewp'),
                 wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
@@ -879,8 +886,14 @@ class Orboni_GiveWP_Sync
                 admin_url('edit.php?post_type=give_forms&page=give-payment-history&view=view-payment-details&id='.$donation_id)
             )."\n");
         } catch (Throwable $e) {
-            // Another plugin's mailer: the note says it all the same.
-            Orboni_GiveWP_Log::error(sprintf('Donation %d: the email to the site\'s admin failed: %s', $donation_id, $e->getMessage()), ['donation_id' => $donation_id]);
+            // Another plugin's mailer: the note says it all the same, and it is not tried again.
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: the email to the site\'s admin could not be sent (%s): %s', $donation_id, $reason, $e->getMessage()), ['donation_id' => $donation_id]);
+
+            return false;
+        }
+        if (! $sent) {
+            // The site's mailer refused it: the note says it all the same, and it is not tried again.
+            Orboni_GiveWP_Log::error(sprintf('Donation %d: the email to the site\'s admin could not be sent (%s).', $donation_id, $reason), ['donation_id' => $donation_id]);
 
             return false;
         }
@@ -1285,7 +1298,7 @@ class Orboni_GiveWP_Sync
         return $id !== ''
             && (string) self::meta($donation_id, Orboni_GiveWP_Gateway::META_SESSION) === $id
             && (string) ($session['client_reference_id'] ?? '') === (string) (int) $donation_id
-            && (string) (((array) ($session['metadata'] ?? []))['give_site'] ?? '') === Orboni_GiveWP_Gateway::site_key();
+            && Orboni_GiveWP_Gateway::is_site(((array) ($session['metadata'] ?? []))['give_site'] ?? '');
     }
 
     /**
@@ -1339,6 +1352,11 @@ class Orboni_GiveWP_Sync
             return;
         }
 
+        if ($donation->status->getValue() !== DonationStatus::PENDING && self::held_page($donation_id) !== '') {
+            // Paid, cancelled, moved by hand or in the trash: nothing holds it from being abandoned any more.
+            self::set_meta($donation_id, self::META_HELD, '');
+        }
+
         $step = self::step($donation, $id);
         if ($step !== null) {
             self::follow($donation, $step, $session, $event);
@@ -1346,8 +1364,15 @@ class Orboni_GiveWP_Sync
             return;
         }
 
+        if (($session['status'] ?? '') === 'open' && ! empty($session['payment']) && (int) ($session['expires_at'] ?? 0) <= time()) {
+            // Held open past its time with a coin chosen: its end as kept is no sooner than it is looked at again ({@see coin_holds()}).
+            self::set_meta($donation_id, self::META_EXPIRES, max((int) self::meta($donation_id, self::META_EXPIRES), self::spare_end($session)));
+        }
+
         $state = self::state($session);
-        $new = (string) self::meta($donation_id, self::META_STATE) !== $state;
+        // A page that ran out while the coin chosen on it held the donation is judged again, until the donation is let go.
+        $new = (string) self::meta($donation_id, self::META_STATE) !== $state
+            || ($state === $id.':expired:unpaid' && self::held_page($donation_id) === $id);
         $status = $donation->status->getValue();
 
         if ($state !== $id.':complete:paid') {
@@ -1456,7 +1481,25 @@ class Orboni_GiveWP_Sync
             $id
         ) : '';
 
-        if ($status === 'expired' && ($current === DonationStatus::PENDING || $held)) {
+        $coin = $status === 'expired' && ($current === DonationStatus::PENDING || $held) ? self::coin_holds($donation, $session) : 0;
+        if ($coin > 0) {
+            // A coin chosen on it: the donor may have sent the payment from an exchange. Abandoned an hour after its end, if nothing comes.
+            if ($held) {
+                self::move($donation, DonationStatus::PENDING, $said.' '.__('The donation waits for its payment again.', 'orboni-for-givewp'));
+            } elseif ($vanished) {
+                self::note($donation->id, $said);
+            }
+            if (self::held_page($donation->id) !== $id) {
+                Orboni_GiveWP_Log::info(sprintf('Donation %d: session %s ran out unpaid with a coin chosen on it; it is not abandoned until an hour after its end.', $donation->id, $id), ['donation_id' => $donation->id]);
+                self::note($donation->id, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('The Orboni payment page %s ran out with nothing paid, but a coin was chosen on it, so the donation is not abandoned yet: the donor may have sent the payment from an exchange, which can take a while to be seen. If nothing arrives on it, the donation is abandoned an hour after the page\'s end.', 'orboni-for-givewp'),
+                    $id
+                ));
+            }
+            self::set_meta($donation->id, self::META_HELD, ['page' => $id, 'ends' => $coin]);
+            self::add_check($donation->id, max(self::spare_look($coin), time() + MINUTE_IN_SECONDS));
+        } elseif ($status === 'expired' && ($current === DonationStatus::PENDING || $held)) {
             self::move($donation, DonationStatus::ABANDONED, $vanished
                 ? $said.' '.__('The payment page has run out, so the donation was abandoned, as one whose page runs out unpaid is; a payment that still arrives on the page completes it.', 'orboni-for-givewp')
                 : __('The Orboni payment page expired with nothing paid.', 'orboni-for-givewp'));
@@ -1468,6 +1511,56 @@ class Orboni_GiveWP_Sync
         if ($vanished) {
             self::alert($donation->id, 'vanished:'.$id.':'.$was, $said);
         }
+        if ($coin === 0 && self::held_page($donation->id) !== '') {
+            self::set_meta($donation->id, self::META_HELD, '');
+        }
+    }
+
+    /**
+     * The donation's page ran out with nothing paid, but a coin was chosen
+     * on it: an address was shown, and a transfer sent from an exchange may
+     * not be seen yet, so the donation is not abandoned until an hour after
+     * its end (COIN_SECONDS). The end is the latest known: kept when the page
+     * was made or when it held the donation, or Orboni's.
+     *
+     * @param  array<string, mixed>  $session  as just read: run out, nothing paid
+     * @return int that end while the coin holds the donation, 0 otherwise
+     */
+    private static function coin_holds(Donation $donation, array $session)
+    {
+        $id = (string) ($session['id'] ?? '');
+        $kept = self::meta($donation->id, self::META_HELD);
+        $ends = max((int) self::meta($donation->id, self::META_EXPIRES), (int) ($session['expires_at'] ?? 0),
+            is_array($kept) && (string) ($kept['page'] ?? '') === $id ? (int) ($kept['ends'] ?? 0) : 0);
+
+        return ! empty($session['payment']) && (string) ($session['payment_status'] ?? '') === 'unpaid'
+            && empty($session['closed_at']) && empty($session['needs_review']) && $ends + self::COIN_SECONDS > time() ? $ends : 0;
+    }
+
+    /** The page a coin chosen held from being abandoned, to be judged again; an empty string when none. */
+    private static function held_page($donation_id)
+    {
+        $kept = self::meta($donation_id, self::META_HELD);
+
+        return is_array($kept) ? (string) ($kept['page'] ?? '') : '';
+    }
+
+    /**
+     * Whether a page asks exactly what the donation comes to now: its amount
+     * may have been changed by hand after the page was opened, up or down.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function asks_due($donation_id, array $session)
+    {
+        $donation = Donation::find((int) $donation_id);
+        if (! $donation instanceof Donation) {
+            return false;
+        }
+        $currency = strtoupper((string) $donation->amount->getCurrency()->getCode());
+
+        return strtoupper((string) ($session['currency'] ?? '')) === $currency
+            && (int) ($session['amount_total'] ?? 0) === Orboni_GiveWP_Gateway::minor($donation->amount->formatToDecimal(), $currency);
     }
 
     /**

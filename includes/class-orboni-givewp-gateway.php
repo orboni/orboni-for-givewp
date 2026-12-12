@@ -254,7 +254,9 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
         $donation_id = (int) ($queryParams['donation-id'] ?? 0);
         [, $session] = Orboni_GiveWP_Sync::sync($donation_id, '', '', self::page_left($queryParams));
 
-        if (is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid' && self::url_arg($session['url'] ?? '') !== '') {
+        // Only while it asks what the donation comes to now: its amount may have been changed by hand since.
+        if (is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid' && self::url_arg($session['url'] ?? '') !== ''
+            && Orboni_GiveWP_Sync::asks_due($donation_id, $session)) {
             return new RedirectResponse(self::url_arg($session['url']));
         }
 
@@ -434,9 +436,32 @@ class Orboni_GiveWP_Gateway extends PaymentGateway
     /**
      * This site among others on the same Orboni project: in the idempotency
      * key and the session's metadata, so two sites' donation 42 never meet.
+     * The home address as saved, not `home_url()`, which a language plugin
+     * (WPML's or Polylang's language folders) or a request over https
+     * changes from one request to the next: a page made in the donor's
+     * request would read as another site's in the webhook's.
      */
     public static function site_key()
     {
+        return substr(hash('sha256', untrailingslashit((string) get_option('home'))), 0, 12);
+    }
+
+    /**
+     * The marker 1.0.6 and earlier put on their pages: a hash of
+     * `home_url()` as this request has it. Still taken as this site's, so a
+     * page open, or with money on its way, when the plugin was updated is
+     * never left behind.
+     */
+    public static function legacy_site_key()
+    {
         return substr(hash('sha256', (string) home_url()), 0, 12);
+    }
+
+    /** Whether a session's site marker is this site's: the one made now, or the one before 1.0.7. */
+    public static function is_site($marker)
+    {
+        $marker = is_string($marker) ? $marker : '';
+
+        return $marker !== '' && ($marker === self::site_key() || $marker === self::legacy_site_key());
     }
 }
